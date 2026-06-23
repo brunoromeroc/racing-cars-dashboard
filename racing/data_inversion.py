@@ -3,13 +3,17 @@ Parser de la planilla 'inversion'. La planilla cruda es inparseable, asi que
 Racing Cars mantiene en ella TABS ESTRUCTURADAS con columnas fijas (las crea
 tools/seed_inversion.py). Esquema:
 
-  Acreedores  : nombre | monto_usd | interes_pct | interes_mensual_usd | ultima_fecha_pago
   GastosFijos : concepto | monto_usd
   Trabados    : vehiculo | valor_usd
   Stock       : marca | anio | modelo | costo | venta | liqui | publi | fecha_ingreso
   Ventas      : mes | anio | cantidad | ganancia_usd | ganancia_cargada
   Comisiones  : persona | concepto | monto         (persona = santi|jose)
   Retiros     : descripcion | fecha | monto_usd
+
+EXCEPCION: los acreedores (inversores) NO se leen de una tab Dash_, sino EN
+VIVO de la hoja cruda 'INVERSION INICIAL' (seccion ACREEDORES). Asi Kevin/Bruno
+editan la planilla normal y el dashboard refleja el cambio sin doble carga.
+Ver _acreedores_crudo().
 
 Devuelve un dict con la forma del DATA.inv del prototipo (claves ASCII).
 """
@@ -23,8 +27,15 @@ from .formato import mes_a_numero
 # Prefijo de las tabs del dashboard, para no colisionar con las hojas crudas
 # de la planilla (STOCK, VENTAS, etc.) ni confundir a quien la edita.
 PREFIJO = "Dash_"
-TABS = ["Acreedores", "GastosFijos", "Trabados", "Stock", "Ventas",
-        "Comisiones", "Retiros"]
+# Acreedores ya NO se lee de Dash_: se parsea en vivo de la hoja cruda
+# 'INVERSION INICIAL' (ver _acreedores_crudo). El resto sigue en tabs Dash_.
+TABS = ["GastosFijos", "Trabados", "Stock", "Ventas", "Comisiones", "Retiros"]
+
+# Hoja cruda real que editan Kevin/Bruno. La seccion de inversores arranca en
+# la fila cuyo encabezado es 'ACREEDORES' y termina en la fila 'CUOTAS A PAGAR'
+# (que ya es un total, no un inversor).
+HOJA_CRUDA = "INVERSION INICIAL"
+SENTINEL_FIN = "cuotas a pagar"
 
 _VERDADERO = {"true", "verdadero", "si", "sí", "x", "1", "1.0", "yes"}
 
@@ -39,6 +50,12 @@ def _num(s):
     return pd.to_numeric(s, errors="coerce").fillna(0.0)
 
 
+def _num1(v) -> float:
+    """Version escalar de _num: una sola celda a float (NaN -> 0)."""
+    n = pd.to_numeric(v, errors="coerce")
+    return 0.0 if pd.isna(n) else float(n)
+
+
 def _bool(v) -> bool:
     return str(v).strip().lower() in _VERDADERO
 
@@ -46,6 +63,106 @@ def _bool(v) -> bool:
 def _fecha_iso(v):
     d = pd.to_datetime(v, errors="coerce", dayfirst=True)
     return None if pd.isna(d) else d.strftime("%Y-%m-%d")
+
+
+def _idx_col(fila: list, *claves: str):
+    """Indice de la 1ra celda cuyo texto (lower/strip) matchea alguna clave.
+
+    Para claves de 1 caracter (ej '%') exige match exacto; para claves mas
+    largas alcanza con que la clave este contenida en la celda.
+    """
+    for i, v in enumerate(fila):
+        t = str(v).strip().lower()
+        for k in claves:
+            if k == t or (len(k) > 1 and k in t):
+                return i
+    return None
+
+
+def _numerar_duplicados(acre: list[dict]) -> list[dict]:
+    """CHINGOLO repetido -> 'CHINGOLO (1)' / 'CHINGOLO (2)' (como en la cruda)."""
+    from collections import Counter
+    total = Counter(a["nombre"] for a in acre)
+    visto: Counter = Counter()
+    for a in acre:
+        if total[a["nombre"]] > 1:
+            visto[a["nombre"]] += 1
+            a["nombre"] = f'{a["nombre"]} ({visto[a["nombre"]]})'
+    return acre
+
+
+def _acreedores_crudo() -> list[dict]:
+    """Parsea los inversores en vivo desde la hoja 'INVERSION INICIAL'.
+
+    Recorre desde el encabezado 'ACREEDORES' hasta la fila 'CUOTAS A PAGAR'.
+    Toma montos/intereses en valor absoluto (en la planilla son deudas, van
+    en negativo) y el % viene como fraccion (0.015 -> 1.50%).
+    """
+    raw = sheets.read_raw("inversion", HOJA_CRUDA)
+
+    fila_h = col_nombre = None
+    for i in range(len(raw)):
+        for j, v in enumerate(raw.iloc[i].tolist()):
+            if str(v).strip().lower() == "acreedores":
+                fila_h, col_nombre = i, j
+                break
+        if fila_h is not None:
+            break
+    if fila_h is None:
+        return []
+
+    h = raw.iloc[fila_h].tolist()
+    col_monto = _idx_col(h, "monto")
+    col_pct = _idx_col(h, "%")
+    col_int = _idx_col(h, "interes", "interés")
+    col_fecha = _idx_col(h, "fecha de pago")
+
+    out: list[dict] = []
+    for i in range(fila_h + 1, len(raw)):
+        fila = raw.iloc[i].tolist()
+        nombre = str(fila[col_nombre]).strip() if col_nombre is not None else ""
+        if nombre.lower() == SENTINEL_FIN:
+            break
+        if not nombre or nombre.lower() == "nan":
+            continue
+        monto = abs(_num1(fila[col_monto])) if col_monto is not None else 0.0
+        if monto == 0:
+            continue  # filas sin capital prestado (ej. PAPA KEVIN en 0)
+        out.append({
+            "nombre": nombre.upper(),
+            "monto_usd": monto,
+            "interes_pct": (abs(_num1(fila[col_pct])) * 100
+                            if col_pct is not None else 0.0),
+            "interes_mensual_usd": (abs(_num1(fila[col_int]))
+                                    if col_int is not None else 0.0),
+            "ultima_fecha_pago": (_fecha_iso(fila[col_fecha])
+                                  if col_fecha is not None else None),
+        })
+    return _numerar_duplicados(out)
+
+
+def _acreedores_dash() -> list[dict]:
+    """Fallback (modo local / cruda ausente): lee la tab Dash_Acreedores."""
+    a = sheets.read_tabla("inversion", PREFIJO + "Acreedores", header_row=0)
+    a.columns = [str(c).strip().lower() for c in a.columns]
+    a = a.dropna(how="all")
+    if not len(a):
+        return []
+    a["monto_usd"] = _num(a.get("monto_usd"))
+    a["interes_pct"] = _num(a.get("interes_pct"))
+    a["interes_mensual_usd"] = _num(a.get("interes_mensual_usd"))
+    out: list[dict] = []
+    for _, r in a.iterrows():
+        if not str(r.get("nombre", "")).strip():
+            continue
+        out.append({
+            "nombre": str(r["nombre"]).strip(),
+            "monto_usd": float(r["monto_usd"]),
+            "interes_pct": float(r["interes_pct"]),
+            "interes_mensual_usd": float(r["interes_mensual_usd"]),
+            "ultima_fecha_pago": _fecha_iso(r.get("ultima_fecha_pago")),
+        })
+    return out
 
 
 def cargar_inversion() -> dict:
@@ -60,21 +177,15 @@ def cargar_inversion() -> dict:
             tablas[t] = pd.DataFrame()
             inv["errores"].append(f"{t}: {e}")
 
-    a = tablas["Acreedores"]
-    if len(a):
-        a["monto_usd"] = _num(a.get("monto_usd"))
-        a["interes_pct"] = _num(a.get("interes_pct"))
-        a["interes_mensual_usd"] = _num(a.get("interes_mensual_usd"))
-        for _, r in a.iterrows():
-            if not str(r.get("nombre", "")).strip():
-                continue
-            inv["acreedores"].append({
-                "nombre": str(r["nombre"]).strip(),
-                "monto_usd": float(r["monto_usd"]),
-                "interes_pct": float(r["interes_pct"]),
-                "interes_mensual_usd": float(r["interes_mensual_usd"]),
-                "ultima_fecha_pago": _fecha_iso(r.get("ultima_fecha_pago")),
-            })
+    # Inversores: en vivo desde la hoja cruda; si no esta (modo local), Dash_.
+    try:
+        if HOJA_CRUDA in sheets.listar_hojas("inversion"):
+            inv["acreedores"] = _acreedores_crudo()
+        if not inv["acreedores"]:
+            inv["acreedores"] = _acreedores_dash()
+    except Exception as e:  # noqa: BLE001  (no romper el dashboard por la cruda)
+        inv["errores"].append(f"Acreedores: {e}")
+        inv["acreedores"] = _acreedores_dash()
 
     g = tablas["GastosFijos"]
     if len(g):
