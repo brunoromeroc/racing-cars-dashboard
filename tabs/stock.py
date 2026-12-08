@@ -80,17 +80,29 @@ def _stock_activo(inv: dict) -> None:
                    f'6px;border-radius:3px;font-size:0.72rem;font-weight:600">'
                    f'{v["dias"]}d</span>')
         filas.append([
-            v["marca"] or "—", str(v["anio"] or "—"), v["modelo"] or "—", ing,
+            v["marca"] or "—", str(v["anio"] or "—"), v["modelo"] or "—",
+            v.get("ubicacion") or '<span class="dim">—</span>', ing,
             fmt_usd(v["costo"]), fmt_usd(v["venta"]), fmt_usd(v["liqui"]),
             cs(fmt_usd(v["liqui"] - v["costo"]), "pos"),
             "Sí" if v["publi"] else '<span class="dim">—</span>',
         ])
     ui.html('<div class="muted-row">Semáforo: 🟢 ≤60 días · 🟡 60-150 · '
             '🔴 &gt;150</div>')
-    ui.tabla(["Marca", "Año", "Modelo", "Ingreso", "Costo", "Venta",
-              "Precio liqui", "Ganancia esp.", "Publicado"], filas,
-             clases_col=["", "", "", "", "num", "num", "num", "num", ""],
+    ui.tabla(["Marca", "Año", "Modelo", "Ubicación", "Ingreso", "Costo",
+              "Venta", "Precio liqui", "Ganancia esp.", "Publicado"], filas,
+             clases_col=["", "", "", "", "", "num", "num", "num", "num", ""],
              scroll=True)
+
+    consig = inv.get("consignaciones") or []
+    if consig and not q:
+        ui.html(f'<div class="rc-h3">Consignaciones ({len(consig)})</div>'
+                '<div class="muted-row">Vehículos de terceros en venta. No '
+                'son capital propio: no suman al costo ni al stock.</div>')
+        ui.tabla(["Tipo", "Marca", "Año", "Modelo", "Publicado"], [
+            [v.get("tipo") or "—", v["marca"] or "—", str(v["anio"] or "—"),
+             v["modelo"] or "—",
+             "Sí" if v["publi"] else '<span class="dim">—</span>']
+            for v in consig], scroll=True)
 
 
 def _trabados(inv: dict) -> None:
@@ -156,8 +168,11 @@ def _ventas(inv: dict) -> None:
 
 def render(ctx: dict) -> None:
     inv = ctx["inv"]
+    f = inv.get("fuentes", {})
     ui.html('<div class="rc-h2">Stock & ventas</div>'
-            '<div class="fuente">Fuente: planilla <code>inversion</code></div>')
+            '<div class="fuente">Fuente: planilla <code>inversion</code> · '
+            f'hojas {f.get("stock", "STOCK")} y {f.get("ventas", "VENTAS")} '
+            '(en vivo) · trabados: Dash_Trabados (carga manual)</div>')
     s1, s2, s3 = st.tabs(["Stock activo", "Trabados", "Ventas históricas"])
     with s1:
         _stock_activo(inv)

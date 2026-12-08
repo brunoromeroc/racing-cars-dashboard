@@ -19,6 +19,8 @@ Devuelve un dict con la forma del DATA.inv del prototipo (claves ASCII).
 """
 from __future__ import annotations
 
+import unicodedata
+
 import pandas as pd
 
 from . import sheets
@@ -141,6 +143,242 @@ def _acreedores_crudo() -> list[dict]:
     return _numerar_duplicados(out)
 
 
+# ---------------------------------------------------------------------------
+# Lectura EN VIVO de las hojas crudas que mantiene Kevin (STOCK, VENTAS,
+# GASTOS FIJOS). Las tabs Dash_ equivalentes quedan solo como respaldo.
+# ---------------------------------------------------------------------------
+HOJA_STOCK = "STOCK"
+HOJA_VENTAS = "VENTAS"
+HOJA_GASTOS = "GASTOS FIJOS"
+
+_PREF_MES = [("ene", 1), ("feb", 2), ("mar", 3), ("abr", 4), ("may", 5),
+             ("jun", 6), ("jul", 7), ("ago", 8), ("sep", 9), ("set", 9),
+             ("oct", 10), ("nov", 11), ("dic", 12)]
+
+
+def _txt(v) -> str:
+    """Celda a texto limpio ('' si esta vacia / NaN)."""
+    try:
+        if v is None or pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    s = str(v).strip()
+    return "" if s.lower() in ("nan", "nat", "none") else s
+
+
+def _norm(v) -> str:
+    """Texto en minuscula, sin acentos ni espacios dobles (para comparar)."""
+    s = unicodedata.normalize("NFKD", _txt(v))
+    s = s.encode("ascii", "ignore").decode("ascii")
+    return " ".join(s.lower().split())
+
+
+def _hoja_real(nombre: str) -> str | None:
+    """Nombre exacto de la hoja, tolerando mayusculas y espacios ('VENTAS ')."""
+    for h in sheets.listar_hojas("inversion"):
+        if h.strip().lower() == nombre.lower():
+            return h
+    return None
+
+
+def _col(etiquetas: list[str], *claves: str):
+    """Indice de la columna cuyo encabezado matchea (exacto, y si no, contiene)."""
+    for k in claves:
+        if k in etiquetas:
+            return etiquetas.index(k)
+    for k in claves:
+        for i, e in enumerate(etiquetas):
+            if len(k) > 3 and k in e:
+                return i
+    return None
+
+
+def _stock_crudo() -> tuple[list[dict], list[dict]]:
+    """(propios, consignaciones) desde la hoja 'STOCK'.
+
+    Propios = filas con nombre y costo cargado, hasta el corte 'CONSIGNACIONES'.
+    Las consignaciones no tienen costo (no son capital de Racing): se listan
+    aparte y no suman a los totales.
+    """
+    hoja = _hoja_real(HOJA_STOCK)
+    if not hoja:
+        return [], []
+    raw = sheets.read_raw("inversion", hoja)
+
+    fila_h, et = None, []
+    for i in range(min(len(raw), 15)):
+        et = [_norm(v) for v in raw.iloc[i].tolist()]
+        if "marca" in et and "modelo" in et:
+            fila_h = i
+            break
+    if fila_h is None:
+        return [], []
+
+    c = {
+        "ubicacion": _col(et, "ubicacion"), "tipo": _col(et, "tipo"),
+        "patente": _col(et, "patente"), "marca": _col(et, "marca"),
+        "anio": _col(et, "ano", "anio"), "modelo": _col(et, "modelo"),
+        "publi": _col(et, "publi"), "fecha": _col(et, "fecha ingreso"),
+        "costo": _col(et, "costo compra", "costo"),
+        "venta": _col(et, "precio venta", "venta"),
+        "liqui": _col(et, "precio liqui", "liqui"),
+        "senada": _col(et, "senada?", "senada"),
+    }
+
+    propios: list[dict] = []
+    consig: list[dict] = []
+    en_consig = False
+    for i in range(fila_h + 1, len(raw)):
+        fila = raw.iloc[i].tolist()
+
+        def cel(k, fila=fila):
+            j = c[k]
+            return fila[j] if j is not None and j < len(fila) else None
+
+        if any(_norm(v) == "consignaciones" for v in fila):
+            en_consig = True
+            continue
+        marca, modelo = _txt(cel("marca")), _txt(cel("modelo"))
+        if not marca and not modelo:
+            continue
+        costo, venta = _num1(cel("costo")), _num1(cel("venta"))
+        liqui = _num1(cel("liqui")) or venta or costo
+        anio = int(_num1(cel("anio")))
+        item = {
+            "marca": marca, "anio": anio or None, "modelo": modelo,
+            "costo": costo, "venta": venta, "liqui": liqui,
+            "publi": _bool(cel("publi")),
+            "fecha_ingreso": _fecha_iso(cel("fecha")),
+            "ubicacion": _txt(cel("ubicacion")), "tipo": _txt(cel("tipo")),
+            "patente": _txt(cel("patente")), "senada": _bool(cel("senada")),
+        }
+        if en_consig:
+            consig.append(item)
+        elif costo > 0:
+            propios.append(item)
+    return propios, consig
+
+
+def _mes_en(texto_norm: str):
+    for palabra in texto_norm.split():
+        for pref, n in _PREF_MES:
+            if palabra.startswith(pref):
+                return n
+    return None
+
+
+def _ventas_crudo() -> list[dict]:
+    """Ventas por mes desde la hoja 'VENTAS' (bloques 'VENTAS <MES>').
+
+    Cantidad = vehiculos listados en el bloque (se respeta la numeracion de
+    Kevin si existe). Ganancia = suma de la columna GANANCIA; el mes cuenta
+    como 'cargado' solo si al menos el 80% de los vehiculos tiene ganancia.
+    """
+    hoja = _hoja_real(HOJA_VENTAS)
+    if not hoja:
+        return []
+    raw = sheets.read_raw("inversion", hoja)
+
+    anio = None
+    for v in raw.to_numpy().ravel():
+        if hasattr(v, "year") and not pd.isna(v) and 2020 <= v.year <= 2100:
+            anio = v.year
+            break
+    if anio is None:
+        return []
+
+    from .formato import MESES_NOMBRE
+
+    bloques: list[dict] = []
+    col_nombre = col_gan = None
+    mes_prev = None
+    actual = None
+    for i in range(len(raw)):
+        fila = raw.iloc[i].tolist()
+        norm = [_norm(v) for v in fila]
+
+        # Encabezado de mes? (celda con 'venta'/'vehiculos' + un mes, sin 'total')
+        enc = None
+        for j, t in enumerate(norm):
+            if (("venta" in t or "vehiculo" in t) and "total" not in t
+                    and _mes_en(t)):
+                enc = j
+                break
+        if enc is not None:
+            mes = _mes_en(norm[enc])
+            if mes_prev is not None and mes < mes_prev:
+                anio += 1
+            mes_prev = mes
+            col_nombre = enc
+            g = _col(norm, "ganancia")
+            if g is not None:
+                col_gan = g
+            actual = {"mes": MESES_NOMBRE[mes], "anio": anio, "nombrados": 0,
+                      "max_num": 0, "n_gan": 0, "suma": 0.0}
+            bloques.append(actual)
+            continue
+        if actual is None or col_nombre is None:
+            continue
+
+        nombre = norm[col_nombre] if col_nombre < len(norm) else ""
+        if not nombre or "total" in nombre:
+            continue
+        actual["nombrados"] += 1
+        if col_nombre > 0:
+            actual["max_num"] = max(actual["max_num"],
+                                    int(_num1(fila[col_nombre - 1])))
+        if col_gan is not None and col_gan < len(fila):
+            g = pd.to_numeric(fila[col_gan], errors="coerce")
+            if not pd.isna(g):
+                actual["n_gan"] += 1
+                actual["suma"] += float(g)
+
+    while bloques and bloques[-1]["nombrados"] == 0:
+        bloques.pop()  # meses futuros preparados pero vacios
+
+    out = []
+    for b in bloques:
+        cantidad = b["max_num"] or b["nombrados"]
+        cargada = b["nombrados"] > 0 and b["n_gan"] >= 0.8 * b["nombrados"]
+        out.append({
+            "mes": b["mes"], "anio": b["anio"], "cantidad": cantidad,
+            "ganancia_usd": b["suma"] if cargada else 0.0,
+            "ganancia_cargada": cargada,
+        })
+    return out
+
+
+def _gastos_crudo() -> list[dict]:
+    """Gastos fijos desde la hoja 'GASTOS FIJOS' (INFO | MONTO, hasta TOTAL)."""
+    hoja = _hoja_real(HOJA_GASTOS)
+    if not hoja:
+        return []
+    raw = sheets.read_raw("inversion", hoja)
+    fila_h = col_m = None
+    for i in range(min(len(raw), 15)):
+        et = [_norm(v) for v in raw.iloc[i].tolist()]
+        col_m = _col(et, "monto")
+        if col_m is not None:
+            fila_h = i
+            break
+    if fila_h is None:
+        return []
+    col_c = _col(et, "info", "concepto", "detalle")
+    if col_c is None:
+        col_c = 0
+    out = []
+    for i in range(fila_h + 1, len(raw)):
+        fila = raw.iloc[i].tolist()
+        concepto = _txt(fila[col_c])
+        if _norm(concepto) == "total":
+            break
+        monto = _num1(fila[col_m])
+        if concepto and monto:
+            out.append({"concepto": concepto.upper(), "monto_usd": monto})
+    return out
+
+
 def _acreedores_dash() -> list[dict]:
     """Fallback (modo local / cruda ausente): lee la tab Dash_Acreedores."""
     a = sheets.read_tabla("inversion", PREFIJO + "Acreedores", header_row=0)
@@ -215,9 +453,9 @@ def cargar_inversion() -> dict:
             if not str(r.get("modelo", "")).strip() and not str(r.get("marca", "")).strip():
                 continue
             inv["stock_activo"].append({
-                "marca": str(r.get("marca", "")).strip(),
+                "marca": _txt(r.get("marca", "")),
                 "anio": int(r["anio"]) if r["anio"] else None,
-                "modelo": str(r.get("modelo", "")).strip(),
+                "modelo": _txt(r.get("modelo", "")),
                 "costo": float(r["costo"]),
                 "venta": float(r["venta"]),
                 "liqui": float(r["liqui"]),
@@ -262,6 +500,37 @@ def cargar_inversion() -> dict:
                     "fecha": _fecha_iso(r.get("fecha")),
                     "monto_usd": float(r["monto_usd"]),
                 })
+
+    # --- En vivo desde las hojas que mantiene Kevin; Dash_ queda de respaldo ---
+    inv["consignaciones"] = []
+    inv["fuentes"] = {"stock": "Dash_Stock", "ventas": "Dash_Ventas",
+                      "gastos": "Dash_GastosFijos"}
+    try:
+        propios, consig = _stock_crudo()
+        if propios:
+            inv["stock_activo"], inv["consignaciones"] = propios, consig
+            inv["fuentes"]["stock"] = HOJA_STOCK
+    except Exception as e:  # noqa: BLE001
+        inv["errores"].append(f"Stock (hoja {HOJA_STOCK}): {e}")
+    try:
+        ventas = _ventas_crudo()
+        if ventas:
+            inv["ventas_historicas"] = ventas
+            inv["fuentes"]["ventas"] = HOJA_VENTAS
+    except Exception as e:  # noqa: BLE001
+        inv["errores"].append(f"Ventas (hoja {HOJA_VENTAS}): {e}")
+    try:
+        gastos = _gastos_crudo()
+        if gastos:
+            inv["gastos_fijos"] = gastos
+            inv["fuentes"]["gastos"] = HOJA_GASTOS
+    except Exception as e:  # noqa: BLE001
+        inv["errores"].append(f"Gastos (hoja {HOJA_GASTOS}): {e}")
+
+    # Los intereses de inversores se calculan aparte (en vivo, por acreedor):
+    # si figuran como gasto fijo se contarian dos veces.
+    inv["gastos_fijos"] = [g for g in inv["gastos_fijos"]
+                           if "interes" not in _norm(g["concepto"])]
 
     inv["totales"] = _totales(inv)
     return inv

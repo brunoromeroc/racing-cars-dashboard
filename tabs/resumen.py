@@ -51,12 +51,15 @@ def render(ctx: dict) -> None:
 
     meses_c = t["ventas_meses_cargados"] or 1
     prom = t["ventas_ganancia_total_cargada"] / meses_c
-    flujo = prom - t["gastos_fijos"]
+    costo_mes = t["gastos_fijos"] + t["interes_mensual"]
+    flujo = prom - costo_mes
     ui.html('<div class="rc-h3">Flujo mensual</div>')
     ui.grid([
         ui.metric_card("Ganancia prom. mensual", fmt_usd(prom),
                        f"Sobre {t['ventas_meses_cargados']} meses cargados", "dim"),
-        ui.metric_card("Gastos fijos mensuales", fmt_usd(t["gastos_fijos"])),
+        ui.metric_card("Gastos fijos + intereses", fmt_usd(costo_mes),
+                       f"Gastos {fmt_usd(t['gastos_fijos'])} · intereses "
+                       f"{fmt_usd(t['interes_mensual'])}", "dim"),
         ui.metric_card("Flujo neto estimado",
                        cs(fmt_usd(flujo), "neg" if flujo < 0 else "pos"),
                        "negativo" if flujo < 0 else None,

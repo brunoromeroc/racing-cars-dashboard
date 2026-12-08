@@ -28,7 +28,9 @@ def render(ctx: dict) -> None:
     acre = inv["acreedores"]
     ui.html('<div class="rc-h2">Inversores & gastos fijos</div>'
             '<div class="fuente">Fuente: planilla <code>inversion</code> · '
-            'hoja INVERSION INICIAL y tab Dash_GastosFijos</div>')
+            f'hojas INVERSION INICIAL y {inv.get("fuentes", {}).get("gastos", "GASTOS FIJOS")}'
+            ' (en vivo) · los intereses se muestran aparte, no como gasto fijo'
+            '</div>')
 
     con_int = [a for a in acre if a["interes_pct"] > 0]
     tasa_prom = (sum(a["interes_pct"] for a in con_int) / len(con_int)
